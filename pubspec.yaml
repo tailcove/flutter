@@ -1,9 +1,12 @@
 name: tailcove_flutter
 description: Flutter client for Tailcove. Sends logs and Dart and Flutter errors from your app, batched, retried and kept across restarts.
-version: 0.1.0
+version: 0.2.0
 homepage: https://tailcove.dev/docs/sending-logs/flutter
 repository: https://github.com/tailcove/flutter
 issue_tracker: https://github.com/tailcove/flutter/issues
+# The masking tests hold made-up keys in the shapes they must catch.
+false_secrets:
+  - /test/masking_test.dart
 topics:
   - logging
   - crash-reporting
