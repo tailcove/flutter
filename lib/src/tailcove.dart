@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 
 import 'device.dart';
 import 'exception.dart';
+import 'masking.dart';
 import 'options.dart';
 import 'queue.dart';
 import 'storage.dart';
@@ -23,7 +24,8 @@ const _maxBackoff = Duration(minutes: 5);
 /// [TailcoveOptions.flushInterval] after the first, or when the app goes to the background), with the app key and app
 /// id in headers. A batch that fails for a reason that may pass (offline, 429, 5xx) stays queued and is retried with
 /// backoff, and the queue is kept in a file so it survives restarts. Every line carries the app id and version, the
-/// OS and a session id. Nothing here throws into the app.
+/// OS and a session id. Secrets are masked before a line is queued (see [TailcoveOptions.maskSecrets]). Nothing here
+/// throws into the app.
 class Tailcove {
   /// Creates a client. Most apps call [Tailcove.init] or [Tailcove.runApp] instead.
   Tailcove(TailcoveOptions options)
@@ -32,6 +34,7 @@ class Tailcove {
         _endpoint = Uri.parse(options.endpoint),
         _http = options.httpClient ?? http.Client(),
         _ownsHttp = options.httpClient == null,
+        _masker = options.maskSecrets ? SecretMasker(options.secretKeys) : null,
         _host = osName() {
     _baseContext = {
       ...deviceContext(),
@@ -83,6 +86,7 @@ class Tailcove {
   final Uri _endpoint;
   final http.Client _http;
   final bool _ownsHttp;
+  final SecretMasker? _masker;
   final String _host;
   late final Map<String, Object?> _baseContext;
   late Map<String, Object?> _context;
@@ -103,14 +107,14 @@ class Tailcove {
 
     try {
       final ts = clock.now().toUtc().toIso8601String();
+      final line = _prepare(level, message, {..._context, ...context}, ts);
 
-      _queue.push({
-        'message': message,
-        'level': level.name,
-        'context': {..._baseContext, ..._context, ...context},
-        'host': _host,
-        'ts': ts,
-      });
+      // A line the hook dropped leaves nothing behind, not even a breadcrumb.
+      if (line == null) {
+        return;
+      }
+
+      _queue.push(line);
       _remember(level, message, ts);
 
       if (_queue.length >= _options.batchSize) {
@@ -141,6 +145,50 @@ class Tailcove {
 
   void emergency(String message, [Map<String, Object?> context = const {}]) =>
       log(TailcoveLevel.emergency, message, context);
+
+  /// The line as it will be queued: secrets masked, then the beforeSend hook. Null when the hook dropped it.
+  ///
+  /// Only what the app passes in is masked. The client's own fields (device, OS, app, environment, session id) are added
+  /// as they are: they hold nothing secret. A key the app sets over one of them is masked like any other.
+  /// Only null from beforeSend drops the line; a hook that throws is reported to onError and the masked line is sent.
+  Map<String, Object?>? _prepare(TailcoveLevel level, String message, Map<String, Object?> context, String ts) {
+    final masker = _masker;
+    Map<String, Object?> line;
+
+    try {
+      line = {
+        'message': masker == null ? message : masker.maskText(message),
+        'level': level.name,
+        'context': {..._baseContext, ...(masker == null ? context : masker.maskContext(context))},
+        'host': _host,
+        'ts': ts,
+      };
+    } catch (error) {
+      // Better a line that says masking failed than one that may carry a secret.
+      _handleError(error);
+      line = {
+        'message': maskingFailedPlaceholder,
+        'level': level.name,
+        'context': <String, Object?>{},
+        'host': _host,
+        'ts': ts,
+      };
+    }
+
+    final beforeSend = _options.beforeSend;
+
+    if (beforeSend == null) {
+      return line;
+    }
+
+    try {
+      return beforeSend(copyLine(line));
+    } catch (error) {
+      _handleError(error);
+
+      return line;
+    }
+  }
 
   /// Reports an error with the exception shape every Tailcove client sends (so it groups into an issue) and the last
   /// log calls before it as breadcrumbs.

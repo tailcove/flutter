@@ -42,6 +42,9 @@ Tailcove makeClient(
   int maxQueueSize = 1000,
   void Function(Object)? onError,
   String? release,
+  bool maskSecrets = true,
+  List<String> secretKeys = const [],
+  TailcoveBeforeSend? beforeSend,
 }) =>
     Tailcove(TailcoveOptions(
       appKey: 'tca_${'a' * 32}',
@@ -55,6 +58,9 @@ Tailcove makeClient(
       onError: onError,
       release: release,
       environment: 'production',
+      maskSecrets: maskSecrets,
+      secretKeys: secretKeys,
+      beforeSend: beforeSend,
     ));
 
 void main() {
@@ -305,6 +311,176 @@ void main() {
       expect(formatted['message'], 'boom');
       expect(formatted['location'], 'package:shop/cart_page.dart:42');
       expect(formatted['trace'], hasLength(2));
+    });
+  });
+
+  group('masking', () {
+    test('masks the message and context before a line is queued', () async {
+      final ingest = FakeIngest([202]);
+      final tailcove = makeClient(ingest);
+      final context = <String, Object?>{
+        'request': {
+          'headers': {'Authorization': 'Bearer abc', 'Accept': 'json'},
+          'cookies': {'sid': 'x', 'theme': 'dark'},
+        },
+        'user': {'id': 7, 'DB_PASSWORD': 1234, 'has_password': true, 'api_key': null},
+        'note': 'key sk_live_51Hx2abcDEF123ghiJKL here',
+        'max_tokens': 300,
+      };
+
+      tailcove.info('GET /login?token=abc123', context);
+      await tailcove.flush();
+
+      final line = ingest.lines(0).single;
+      expect(line['message'], 'GET /login?token=[redacted]');
+      expect(line['context']['request'], {
+        'headers': {'Authorization': '[redacted]', 'Accept': 'json'},
+        'cookies': '[redacted]',
+      });
+      expect(line['context']['user'], {'id': 7, 'DB_PASSWORD': '[redacted]', 'has_password': true, 'api_key': null});
+      expect(line['context']['note'], 'key [key] here');
+      expect(line['context']['max_tokens'], 300);
+      expect(line['context']['session_id'], hasLength(16), reason: 'the client\'s own session id is not a secret');
+      expect((context['user'] as Map)['DB_PASSWORD'], 1234, reason: 'the caller\'s map is never changed');
+    });
+
+    test('leaves the client\'s own fields alone and walks only what the app passes in', () async {
+      final ingest = FakeIngest([202]);
+      final tailcove = makeClient(ingest, release: 'build token=abc');
+
+      tailcove.info('hi', {'session_id': 'visit-1', 'note': 'token=abc'});
+      await tailcove.flush();
+
+      final context = ingest.lines(0).single['context'];
+      expect(context['app']['version'], 'build token=abc');
+      expect(context['session_id'], 'visit-1');
+      expect(context['note'], 'token=[redacted]');
+    });
+
+    test('masks the context set with setContext and the options', () async {
+      final ingest = FakeIngest([202]);
+      final tailcove = makeClient(ingest);
+
+      tailcove.setContext({'stripe_secret': 'sk_test_abcdefghijklmnop'});
+      tailcove.info('charged');
+      await tailcove.flush();
+
+      expect(ingest.lines(0).single['context']['stripe_secret'], '[redacted]');
+    });
+
+    test('masks captured errors: message, exception, stack and breadcrumbs', () async {
+      final ingest = FakeIngest([202]);
+      final tailcove = makeClient(ingest, maskSecrets: true);
+
+      tailcove.addBreadcrumb('POST /login password=hunter2');
+      tailcove.captureException(
+        Exception('login failed for token=abc123'),
+        stackTrace: StackTrace.fromString('#0      login (package:shop/auth.dart:12:3) api_key=k_live_1'),
+      );
+      await tailcove.flush();
+
+      final line = ingest.lines(0).single;
+      final body = ingest.requests.single.body;
+      expect(line['message'], 'login failed for token=[redacted]');
+      expect(line['context']['exception']['message'], 'login failed for token=[redacted]');
+      expect(line['context']['exception']['trace'].single, contains('api_key=[redacted]'));
+      expect(line['context']['breadcrumbs'].single['message'], 'POST /login password=[redacted]');
+      expect(body, isNot(contains('hunter2')));
+      expect(body, isNot(contains('abc123')));
+      expect(body, isNot(contains('k_live_1')));
+    });
+
+    test('masks errors reported through FlutterError.onError', () async {
+      final ingest = FakeIngest([202]);
+      final previousFlutter = FlutterError.onError;
+      FlutterError.onError = (_) {};
+      final tailcove = Tailcove.init(TailcoveOptions(
+        appKey: 'tca_${'c' * 32}',
+        appId: 'com.acme.shop',
+        httpClient: ingest.client,
+        storage: MemoryTailcoveStorage(),
+      ));
+
+      FlutterError.onError!(FlutterErrorDetails(exception: FlutterError('bad url https://x.test/?secret=s3cr3t')));
+      await tailcove.flush();
+
+      expect(ingest.lines(0).single['message'], 'bad url https://x.test/?secret=[redacted]');
+      await tailcove.close();
+      FlutterError.onError = previousFlutter;
+    });
+
+    test('sends everything unchanged when maskSecrets is false', () async {
+      final ingest = FakeIngest([202]);
+      final tailcove = makeClient(ingest, maskSecrets: false);
+
+      tailcove.info('token=abc123', {'password': 'hunter2'});
+      await tailcove.flush();
+
+      final line = ingest.lines(0).single;
+      expect(line['message'], 'token=abc123');
+      expect(line['context']['password'], 'hunter2');
+    });
+
+    test('masks the extra secretKeys too', () async {
+      final ingest = FakeIngest([202]);
+      final tailcove = makeClient(ingest, secretKeys: ['customer_ssn']);
+
+      tailcove.info('customer_ssn=123-45-6789', {'customer_ssn': '123-45-6789', 'name': 'ada'});
+      await tailcove.flush();
+
+      final line = ingest.lines(0).single;
+      expect(line['message'], 'customer_ssn=[redacted]');
+      expect(line['context']['customer_ssn'], '[redacted]');
+      expect(line['context']['name'], 'ada');
+    });
+
+    test('beforeSend sees the masked line and can change it', () async {
+      final ingest = FakeIngest([202]);
+      final seen = <String>[];
+      final tailcove = makeClient(ingest, beforeSend: (line) {
+        seen.add(line['message'] as String);
+        (line['context'] as Map<String, Object?>)['email'] = '[email]';
+
+        return line;
+      });
+
+      tailcove.info('token=abc123', {'email': 'ada@example.com'});
+      await tailcove.flush();
+
+      expect(seen, ['token=[redacted]']);
+      expect(ingest.lines(0).single['context']['email'], '[email]');
+    });
+
+    test('beforeSend can drop a line, and a dropped line is not kept as a breadcrumb', () async {
+      final ingest = FakeIngest([202]);
+      final tailcove = makeClient(ingest, beforeSend: (line) => line['level'] == 'debug' ? null : line);
+
+      tailcove.debug('noisy');
+      tailcove.info('kept');
+      tailcove.captureException(Exception('boom'));
+      await tailcove.flush();
+
+      final lines = ingest.lines(0);
+      expect(lines.map((line) => line['message']), ['kept', 'boom']);
+      expect((lines[1]['context']['breadcrumbs'] as List).map((crumb) => crumb['message']), ['kept']);
+    });
+
+    test('a beforeSend that throws loses nothing: the masked line goes out as it was', () async {
+      final ingest = FakeIngest([202]);
+      final errors = <Object>[];
+      final tailcove = makeClient(ingest, onError: errors.add, beforeSend: (line) {
+        line['message'] = 'changed';
+        (line['context'] as Map<String, Object?>)['extra'] = 1;
+        throw StateError('hook broke');
+      });
+
+      expect(() => tailcove.info('token=abc123', {'n': 1}), returnsNormally);
+      await tailcove.flush();
+
+      final line = ingest.lines(0).single;
+      expect(line['message'], 'token=[redacted]');
+      expect(line['context'], isNot(contains('extra')));
+      expect(errors.single, isA<StateError>());
     });
   });
 

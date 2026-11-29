@@ -89,6 +89,35 @@ Tailcove.instance.setContext({'plan': 'pro'}); // on every following line
 Tailcove.instance.setUser(null);               // on sign-out
 ```
 
+## Secrets stay in the app
+
+Passwords, tokens and API keys are masked on the device, before a line is queued, so they never cross the network. That covers the message, every string in the context, and errors the client reports for you, stack included.
+
+- A value after a key that names a secret becomes `[redacted]`: `password=hunter2`, `?token=abc123`, `"api_key": "..."`, `Authorization: Bearer ...`, `Cookie: ...`.
+- In the context, a key like `password`, `db_password`, `apiKey`, `client_secret` or `cookies` loses its whole value, even a nested map or list. `null` and `true`/`false` stay, so `has_password: true` still reads fine.
+- Credentials you can tell by their shape become `[key]` wherever they are: JWTs, AWS access key ids, Stripe secret and webhook keys, GitHub and Slack tokens, Google API keys and private key blocks.
+
+Names like `max_tokens`, `token_count` or `password_changed_at` aren't touched, and neither is a bare `password: too short` in a sentence. The rules are the same ones the Tailcove server uses.
+
+Add your own key names with `secretKeys`. They match whole names, ignoring case, `-`, `_`, `.` and spaces, so `customer_ssn` also catches `customerSsn` and `CUSTOMER-SSN`.
+
+For anything else, `beforeSend` gets each line after masking. Change it and return it, or return `null` to drop it:
+
+```dart
+TailcoveOptions(
+  appKey: 'tca_your_app_key',
+  appId: 'com.acme.shop',
+  secretKeys: ['customer_ssn'],
+  beforeSend: (line) {
+    if (line['level'] == 'debug') return null; // keep debug lines on the device
+    (line['context'] as Map<String, Object?>).remove('cart');
+    return line;
+  },
+)
+```
+
+If `beforeSend` throws, the line still goes out, masked, and the error goes to `onError`. A dropped line isn't kept as a breadcrumb either.
+
 ## What gets added automatically
 
 - `app.id` and `app.version`: your app id and `release`
@@ -114,6 +143,9 @@ Tailcove.instance.setUser(null);               // on sign-out
 - `traceLimit`: stack frames kept per error. Default `20`.
 - `enabled`: set `false` to turn the client off, for example in tests.
 - `onError`: called when a batch cannot be sent or is refused. Failures are otherwise silent.
+- `maskSecrets`: mask secrets before a line is queued. Default `true`. Set `false` to send lines exactly as written.
+- `secretKeys`: extra key names to treat as secret, on top of the built-in ones.
+- `beforeSend`: called with each line after masking. Return it (changed or not) to send it, or `null` to drop it.
 
 ## How delivery works
 
