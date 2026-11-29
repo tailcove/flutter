@@ -2,6 +2,10 @@ import 'package:http/http.dart' as http;
 
 import 'storage.dart';
 
+/// Called with each line, after secrets were masked, just before it is queued. Return the line (changed or not) to
+/// send it, or null to drop it.
+typedef TailcoveBeforeSend = Map<String, Object?>? Function(Map<String, Object?> line);
+
 /// The levels the ingest endpoint understands. Anything else becomes `info`, as on the server.
 enum TailcoveLevel { debug, info, notice, warning, error, critical, alert, emergency }
 
@@ -25,6 +29,9 @@ class TailcoveOptions {
     this.enabled = true,
     this.onError,
     this.httpClient,
+    this.maskSecrets = true,
+    this.secretKeys = const [],
+    this.beforeSend,
   });
 
   /// The source's app key (Settings > Mobile apps). It ships inside the app: public by design.
@@ -77,4 +84,17 @@ class TailcoveOptions {
 
   /// For tests and custom networking.
   final http.Client? httpClient;
+
+  /// Mask passwords, tokens, API keys and similar values in every line before it leaves the app: the value after a
+  /// secret key name becomes `[redacted]` and credentials known by their shape (JWTs, AWS, Stripe, GitHub, Slack and
+  /// Google keys, private key blocks) become `[key]`. Errors and their stacks are covered too.
+  final bool maskSecrets;
+
+  /// Extra key names to treat as secret, on top of the built-in ones. Compared without case, `-`, `_`, `.` or spaces,
+  /// as whole names: `customer_ssn` also matches `customerSsn` and `CUSTOMER-SSN`.
+  final List<String> secretKeys;
+
+  /// Called with each line after masking, just before it is queued. Return it, changed or not, to send it, or null to
+  /// drop it. If it throws, the masked line is sent as it was and the error goes to [onError].
+  final TailcoveBeforeSend? beforeSend;
 }
