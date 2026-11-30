@@ -3,10 +3,14 @@ name: publish
 # pub.dev automated publishing: a pushed v* tag publishes through OIDC, no stored token.
 # Enable it once on pub.dev (package admin > Automated publishing > GitHub Actions, repository tailcove/flutter,
 # tag pattern v{{version}}, environment pub.dev).
+# auto-release.yml starts this on the tag it pushes (a tag pushed with the workflow's own token starts nothing by
+# itself), so pub.dev must also accept workflow_dispatch: package admin > Automated publishing >
+# "Enable publishing from workflow_dispatch events".
 on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,13 +28,16 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
-      - name: Check tag matches pubspec version
+      # The tag is the version: pubspec.yaml on main keeps the last number written by hand, and the
+      # published package gets the tag's, without a commit.
+      - name: Set the version from the tag
         run: |
-          version="$(grep '^version:' pubspec.yaml | awk '{print $2}')"
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match pubspec.yaml version $version" >&2
+          if [ "$GITHUB_REF_TYPE" != "tag" ] || ! echo "$GITHUB_REF_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "Run this on a v* release tag, not on $GITHUB_REF_NAME" >&2
             exit 1
           fi
+          sed -i "s/^version: .*/version: ${GITHUB_REF_NAME#v}/" pubspec.yaml
+          grep '^version:' pubspec.yaml
       - run: flutter pub get
       - run: flutter test
       - run: dart pub publish --force
